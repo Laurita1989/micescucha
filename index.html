@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Simulador Mic — Cartilla y Respuesta en Frecuencia</title>
+<style>
+:root{--bg:#f6f8fb;--card:#fff;--accent:#1766d1;--muted:#475569;--ok:#10b981}
+body{font-family:Inter,system-ui,Arial,sans-serif;background:var(--bg);margin:0;color:#0f172a}
+.header{background:var(--accent);color:#fff;padding:12px 16px}
+.container{max-width:1150px;margin:16px auto;padding:12px}
+.grid{display:grid;grid-template-columns:360px 1fr;gap:14px}
+.card{background:var(--card);padding:12px;border-radius:10px;box-shadow:0 6px 18px rgba(10,20,40,0.06)}
+label{display:block;font-weight:600;margin:8px 0}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+select,input,button{padding:8px;border-radius:8px;border:1px solid #e6e9f0;background:#fff;font-size:14px}
+button{cursor:pointer;background:var(--accent);color:#fff;border:0}
+button.secondary{background:#6b7280}
+canvas{background:#08121a;border-radius:8px;display:block;width:100%}
+.small{font-size:13px;color:var(--muted)}
+.meter{height:10px;background:#e6e7ee;border-radius:6px;overflow:hidden}
+.meter-fill{height:100%;background:var(--ok);width:0%}
+.footer{margin-top:12px;color:var(--muted);font-size:13px;text-align:center}
+@media (max-width:900px){.grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="header"><strong>Simulador de Micrófono</strong> — Cartilla con respuesta en frecuencia</div>
+<div class="container">
+  <div class="grid">
+    <!-- Controls -->
+    <div class="card">
+      <h3>Controles</h3>
+
+      <label>Micrófono</label>
+      <div class="row">
+        <button id="btnStart">▶ Activar Mic</button>
+        <button id="btnStop" class="secondary" disabled>⏹ Detener</button>
+      </div>
+      <div id="status" class="small" style="margin-top:8px">Mic sin activar</div>
+
+      <hr/>
+
+      <label>Tipo / Cartilla</label>
+      <select id="micType">
+        <option value="condenser">Condensador (U87-like)</option>
+        <option value="dynamic">Dinámico (SM57-like)</option>
+        <option value="ribbon">Cinta (Royer-like)</option>
+        <option value="shotgun">Shotgun (direccional)</option>
+        <option value="omni">Omnidireccional</option>
+      </select>
+
+      <label>Patrón polar (audible solo como ganancia)</label>
+      <select id="polar">
+        <option value="cardioid">Cardioide</option>
+        <option value="omni">Omnidireccional</option>
+        <option value="figure8">Figura-8</option>
+        <option value="supercardioid">Supercardioide</option>
+        <option value="shotgun">Shotgun</option>
+      </select>
+
+      <label>Ángulo (°)</label>
+      <div class="row">
+        <input id="angle" type="range" min="0" max="360" value="0" style="flex:1">
+        <input id="angleNum" type="number" min="0" max="360" value="0" style="width:80px">
+      </div>
+
+      <label>Distancia (m)</label>
+      <div class="row">
+        <input id="distance" type="range" min="0.05" max="3" step="0.01" value="0.5" style="flex:1">
+        <input id="distanceNum" type="number" min="0.05" max="3" step="0.01" value="0.5" style="width:80px">
+      </div>
+
+      <label>Rotación automática</label>
+      <div class="row"><input id="auto" type="checkbox"><span class="small">rotar</span></div>
+      <label>Velocidad (°/s)</label>
+      <div class="row"><input id="speed" type="range" min="1" max="180" value="30" style="flex:1"><input id="speedNum" type="number" min="1" max="180" value="30" style="width:80px"></div>
+
+      <hr/>
+      <div class="row">
+        <button id="export" class="secondary">💾 Exportar configuración</button>
+        <button id="reset" class="secondary">🔁 Reset</button>
+      </div>
+
+      <div class="small" style="margin-top:10px">
+        Importante: usá auriculares para evitar retroalimentación. Abrí desde servidor local (Live Server o python -m http.server).
+      </div>
+    </div>
+
+    <!-- Visuals -->
+    <div>
+      <div class="card" style="margin-bottom:12px">
+        <h3>Respuesta en frecuencia (cartilla seleccionada)</h3>
+        <canvas id="freqCanvas" width="900" height="260"></canvas>
+        <div class="small" style="margin-top:8px">Eje horizontal: frecuencia (Hz, log). Eje vertical: dB.</div>
+      </div>
+
+      <div class="card" style="margin-bottom:12px">
+        <h3>Diagrama polar (cartilla)</h3>
+        <canvas id="polarCanvas" width="900" height="260"></canvas>
+      </div>
+
+      <div class="card" style="margin-bottom:12px">
+        <h3>Forma de onda (procesada)</h3>
+        <canvas id="waveCanvas" width="900" height="140"></canvas>
+        <div style="margin-top:8px"><label class="small">Nivel RMS</label><div class="meter"><div id="rmsFill" class="meter-fill"></div></div></div>
+      </div>
+
+      <div class="card">
+        <h3>Espectro (entrada)</h3>
+        <canvas id="specCanvas" width="900" height="140"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <div class="footer">Simulador pedagógico — curvas aproximadas. Puedo añadir importador de cartillas reales en CSV/JSON si querés.</div>
+</div>
+
+<script>
+/* ---------------- Presets: filter chain specs (educational approximations) 
+Each preset: array of filter descriptors {type, freq, Q, gainDb} applied in series.
+We'll build Biquad nodes accordingly and compute combined freq response.
+*/
+const PRESET_FILTERS = {
+  condenser: [
+    {type:'lowshelf', freq:120, Q:0.7, gain:1.5},
+    {type:'peaking', freq:3000, Q:0.9, gain:2.5},
+    {type:'highshelf', freq:10000, Q:0.7, gain:2.0}
+  ],
+  dynamic: [
+    {type:'lowshelf', freq:100, Q:0.7, gain:2.5},
+    {type:'peaking', freq:3000, Q:0.9, gain:1.5},
+    {type:'highshelf', freq:10000, Q:0.7, gain:-6}
+  ],
+  ribbon: [
+    {type:'lowshelf', freq:120, Q:0.7, gain:-2},
+    {type:'peaking', freq:2500, Q:0.8, gain:1},
+    {type:'highshelf', freq:9000, Q:0.7, gain:-6}
+  ],
+  shotgun: [
+    {type:'highpass', freq:120, Q:0.7, gain:0},
+    {type:'peaking', freq:4000, Q:1.0, gain:3},
+    {type:'highshelf', freq:8000, Q:0.7, gain:1.5}
+  ],
+  omni: [
+    // flat: tiny shelving
+    {type:'lowshelf', freq:100, Q:0.7, gain:0},
+    {type:'highshelf', freq:12000, Q:0.7, gain:0}
+  ]
+};
+
+/* DOM */
+const btnStart = document.getElementById('btnStart'), btnStop = document.getElementById('btnStop');
+const statusEl = document.getElementById('status');
+const micTypeSel = document.getElementById('micType'), polarSel = document.getElementById('polar');
+const angleSlider = document.getElementById('angle'), angleNum = document.getElementById('angleNum');
+const distSlider = document.getElementById('distance'), distNum = document.getElementById('distanceNum');
+const autoChk = document.getElementById('auto'), speedSlider = document.getElementById('speed'), speedNum = document.getElementById('speedNum');
+const exportBtn = document.getElementById('export'), resetBtn = document.getElementById('reset');
+
+const freqCanvas = document.getElementById('freqCanvas'), fCtx = freqCanvas.getContext('2d');
+const polarCanvas = document.getElementById('polarCanvas'), pCtx = polarCanvas.getContext('2d');
+const waveCanvas = document.getElementById('waveCanvas'), wCtx = waveCanvas.getContext('2d');
+const specCanvas = document.getElementById('specCanvas'), sCtx = specCanvas.getContext('2d');
+const rmsFill = document.getElementById('rmsFill');
+
+let audioCtx = null, mediaStream = null, sourceNode = null;
+let analyser = null, analyserData=null, freqData=null;
+let filters = []; // active biquad nodes
+let postGain = null, proximityShelf = null;
+let destination = null, audioEl = null;
+let animId = null, rotationAngle = 0;
+
+/* polar functions */
+function deg2rad(d){return d*Math.PI/180;}
+function polarBase(name, theta){
+  switch(name){
+    case 'cardioid': return Math.max(0, 0.5*(1+Math.cos(theta)));
+    case 'omni': return 1;
+    case 'figure8': return Math.abs(Math.cos(theta));
+    case 'supercardioid': return Math.max(0, 0.37 + 0.63*Math.cos(theta));
+    case 'shotgun': return Math.max(0, Math.pow(Math.cos(theta/2), 12));
+    default: return 1;
+  }
+}
+
+/* distance/proximity */
+function distGain(d){
+  const ref=0.2; return Math.min(4, ref/Math.max(d,0.02));
+}
+function proximityDb(d){
+  const maxBoost=8; return Math.max(0, maxBoost*(1 - Math.min(1,d/0.5)));
+}
+
+/* init UI */
+angleSlider.addEventListener('input', ()=>{ angleNum.value = angleSlider.value; });
+angleNum.addEventListener('input', ()=>{ angleSlider.value = angleNum.value; });
+distSlider.addEventListener('input', ()=>{ distNum.value = distSlider.value; });
+distNum.addEventListener('input', ()=>{ distSlider.value = distNum.value; });
+speedSlider.addEventListener('input', ()=>{ speedNum.value = speedSlider.value; });
+speedNum.addEventListener('input', ()=>{ speedSlider.value = speedNum.value; });
+
+btnStart.addEventListener('click', startMic);
+btnStop.addEventListener('click', stopMic);
+micTypeSel.addEventListener('change', ()=>{ rebuildFilters(); drawFreqResponse(); });
+polarSel.addEventListener('change', ()=>{}); // polar only used for gain
+autoChk.addEventListener('change', ()=>{ if(!autoChk.checked) rotationAngle = Number(angleSlider.value); });
+
+exportBtn.addEventListener('click', ()=>{
+  const cfg = { type: micTypeSel.value, polar: polarSel.value, angle: Number(angleSlider.value), distance: Number(distSlider.value) };
+  const blob = new Blob([JSON.stringify(cfg,null,2)],{type:'application/json'});
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download='mic-config.json'; a.click();
+});
+resetBtn.addEventListener('click', ()=>{ micTypeSel.value='condenser'; polarSel.value='cardioid'; angleSlider.value=0; angleNum.value=0; distSlider.value=0.5; distNum.value=0.5; proximityShelf.gain.setValueAtTime(0,audioCtx?audioCtx.currentTime:0); rebuildFilters(); drawFreqResponse(); });
+
+/* start microphone and build audio graph */
+async function startMic(){
+  try{
+    if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('getUserMedia no soportado');
+    btnStart.disabled = true;
+    statusEl.textContent = 'Solicitando permiso de micrófono...';
+
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio:true });
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+    // ensure resumed
+    if(audioCtx.state === 'suspended') await audioCtx.resume();
+
+    // nodes
+    sourceNode = audioCtx.createMediaStreamSource(mediaStream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 2048;
+    analyserData = new Uint8Array(analyser.fftSize);
+    freqData = new Uint8Array(analyser.frequencyBinCount);
+
+    // build filters for preset
+    postGain = audioCtx.createGain(); postGain.gain.value = 1;
+    proximityShelf = audioCtx.createBiquadFilter(); proximityShelf.type='lowshelf'; proximityShelf.frequency.value = 200; proximityShelf.gain.value = 0;
+
+    rebuildFilters(); // builds `filters` array and connects them
+
+    // chain: source -> filters... -> proximityShelf -> postGain -> analyser & destination
+    const lastNode = filters.length? filters[filters.length-1] : sourceNode;
+    if(filters.length){
+      // source -> first filter
+      sourceNode.connect(filters[0]);
+      // connect filter chain
+      for(let i=0;i<filters.length-1;i++) filters[i].connect(filters[i+1]);
+      filters[filters.length-1].connect(proximityShelf);
+    } else {
+      sourceNode.connect(proximityShelf);
+    }
+    proximityShelf.connect(postGain);
+    postGain.connect(analyser);
+
+    // route to speakers via MediaStreamDestination + audio element
+    destination = audioCtx.createMediaStreamDestination();
+    postGain.connect(destination);
+    audioEl = new Audio(); audioEl.autoplay = true; audioEl.srcObject = destination.stream;
+    try{ await audioEl.play(); }catch(e){ console.warn('audioEl.play blocked:',e); }
+
+    btnStop.disabled = false;
+    statusEl.textContent = 'Mic activo — procesando';
+    drawFreqResponse();
+    animate();
+
+  }catch(err){
+    console.error(err);
+    statusEl.textContent = 'Error: ' + (err.message || err);
+    btnStart.disabled = false;
+  }
+}
+
+/* stop and cleanup */
+function stopMic(){
+  try{
+    if(mediaStream) mediaStream.getTracks().forEach(t=>t.stop());
+    if(audioEl){ audioEl.pause(); audioEl.srcObject = null; audioEl = null; }
+    if(audioCtx){ audioCtx.close(); audioCtx = null; }
+  }catch(e){ console.warn(e); }
+  mediaStream = null; sourceNode = null; analyser = null; filters = []; postGain = null; proximityShelf = null; destination = null;
+  btnStart.disabled = false; btnStop.disabled = true; statusEl.textContent = 'Mic detenido';
+  cancelAnimationFrame(animId);
+  clearCanvases();
+}
+
+/* rebuild filters for selected preset */
+function rebuildFilters(){
+  if(!audioCtx) {
+    // create virtual placeholder proximityShelf to avoid errors on reset
+    return;
+  }
+  // disconnect previous
+  filters.forEach(n=>{try{n.disconnect()}catch(e){}});
+  filters = [];
+  const preset = PRESET_FILTERS[micTypeSel.value] || [];
+  for(let spec of preset){
+    const b = audioCtx.createBiquadFilter();
+    // map our 'peaking' to 'peaking', highshelf/lowshelf/highpass etc
+    b.type = spec.type === 'peaking' ? 'peaking' : spec.type;
+    b.frequency.value = spec.freq;
+    if(spec.Q !== undefined) b.Q.value = spec.Q;
+    if(spec.gain !== undefined) b.gain.value = spec.gain;
+    filters.push(b);
+  }
+  // ensure proximityShelf exists
+  if(!proximityShelf){ proximityShelf = audioCtx.createBiquadFilter(); proximityShelf.type='lowshelf'; proximityShelf.frequency.value=200; proximityShelf.gain.value=0; }
+}
+
+/* compute combined frequency response from filter chain: multiply magnitudes */
+function computeCombinedResponse(){
+  const N = 512;
+  // frequencies log spaced 20..20k
+  const freqs = new Float32Array(N);
+  const mag = new Float32Array(N);
+  const phase = new Float32Array(N);
+  for(let i=0;i<N;i++){
+    const logf = Math.log10(20) + (i/(N-1))*(Math.log10(20000)-Math.log10(20));
+    freqs[i] = Math.pow(10,logf);
+    mag[i] = 1.0;
+  }
+  // for each biquad, get its response and multiply
+  for(let node of filters.concat([proximityShelf])){ // include proximity shelf
+    const h = new Float32Array(N);
+    const p = new Float32Array(N);
+    try{
+      node.getFrequencyResponse(freqs, h, p);
+      for(let i=0;i<N;i++) mag[i] *= h[i];
+    }catch(e){
+      // fallback: ignore
+    }
+  }
+  // convert mag to dB
+  const db = Array.from(mag).map(v => 20*Math.log10(Math.max(1e-9, v)));
+  return {freqs: Array.from(freqs), db};
+}
+
+/* draw frequency response */
+function drawFreqResponse(){
+  const w = freqCanvas.width, h = freqCanvas.height;
+  fCtx.fillStyle = '#08121a'; fCtx.fillRect(0,0,w,h);
+  // axes
+  fCtx.strokeStyle = 'rgba(255,255,255,0.06)'; fCtx.lineWidth=1;
+  fCtx.beginPath(); fCtx.moveTo(50,8); fCtx.lineTo(50,h-24); fCtx.lineTo(w-12,h-24); fCtx.stroke();
+  // grid horizontal dB lines -20..+10
+  fCtx.fillStyle = '#8892a1'; fCtx.font = '12px sans-serif';
+  const dbTop = 10, dbBottom = -20;
+  for(let db = dbTop; db>=dbBottom; db-=5){
+    const y = map(db, dbTop, dbBottom, 12, h-28);
+    fCtx.strokeStyle = 'rgba(255,255,255,0.03)';
+    fCtx.beginPath(); fCtx.moveTo(50,y); fCtx.lineTo(w-12,y); fCtx.stroke();
+    fCtx.fillText(db + ' dB', 8, y+4);
+  }
+  // label freq ticks (log)
+  const freqsTicks = [20,50,100,200,500,1000,2000,5000,10000,20000];
+  fCtx.textAlign='center';
+  for(let f of freqsTicks){
+    const x = freqToX(f, w);
+    fCtx.fillStyle = '#8892a1'; fCtx.fillText(f>=1000? (f/1000)+'k': f, x, h-6);
+  }
+  // compute response
+  const resp = computeCombinedResponse();
+  const freqs = resp.freqs, db = resp.db;
+  // draw curve
+  fCtx.beginPath();
+  for(let i=0;i<freqs.length;i++){
+    const x = freqToX(freqs[i], w);
+    const y = map(db[i], dbTop, dbBottom, 12, h-28);
+    if(i===0) fCtx.moveTo(x,y); else fCtx.lineTo(x,y);
+  }
+  fCtx.strokeStyle = '#00d1ff'; fCtx.lineWidth = 2; fCtx.stroke();
+}
+
+/* helper mapping */
+function map(v, a, b, c, d){ return c + (v - a) * (d - c) / (b - a); }
+function freqToX(f, w){
+  const left = 50, right = w-12;
+  const x = Math.log10(f) - Math.log10(20);
+  const span = Math.log10(20000) - Math.log10(20);
+  return left + (x/span) * (right-left);
+}
+
+/* draw polar */
+function drawPolar(){
+  const w = polarCanvas.width, h = polarCanvas.height;
+  pCtx.fillStyle = '#08121a'; pCtx.fillRect(0,0,w,h);
+  const cx=w/2, cy=h/2, R=Math.min(w,h)/2-30;
+  // circles
+  pCtx.strokeStyle='rgba(255,255,255,0.06)'; pCtx.lineWidth=1;
+  for(let r=1;r<=4;r++){ pCtx.beginPath(); pCtx.arc(cx,cy,R*(r/4),0,2*Math.PI); pCtx.stroke(); }
+  // polar curve
+  pCtx.beginPath();
+  const name = polarSel.value;
+  for(let a=0;a<=360;a+=2){
+    const rad = a*Math.PI/180;
+    const resp = polarBase(name, rad);
+    const x = cx + Math.cos(rad - Math.PI/2) * (R * resp);
+    const y = cy + Math.sin(rad - Math.PI/2) * (R * resp);
+    if(a===0) pCtx.moveTo(x,y); else pCtx.lineTo(x,y);
+  }
+  pCtx.closePath();
+  pCtx.fillStyle='rgba(0,209,255,0.06)'; pCtx.fill();
+  pCtx.strokeStyle='#00d1ff'; pCtx.lineWidth=2; pCtx.stroke();
+  // marker
+  const ang = rotationAngle % 360;
+  const rad = ang*Math.PI/180;
+  const mx = cx + Math.cos(rad - Math.PI/2)*(R*1.05);
+  const my = cy + Math.sin(rad - Math.PI/2)*(R*1.05);
+  pCtx.fillStyle = '#ffcf00'; pCtx.beginPath(); pCtx.arc(mx,my,6,0,2*Math.PI); pCtx.fill();
+}
+
+/* waveform and spectrum drawing */
+function drawWaveform(){
+  if(!analyser) return;
+  const bufLen = analyser.fftSize;
+  const td = new Uint8Array(bufLen);
+  analyser.getByteTimeDomainData(td);
+  const w = waveCanvas.width, h = waveCanvas.height;
+  wCtx.fillStyle = '#08121a'; wCtx.fillRect(0,0,w,h);
+  wCtx.lineWidth = 1.6; wCtx.strokeStyle = '#00ffcc';
+  wCtx.beginPath();
+  const slice = w / bufLen; let x=0;
+  for(let i=0;i<bufLen;i++){
+    const v = (td[i]-128)/128;
+    const y = (v * h/2) + h/2;
+    if(i===0) wCtx.moveTo(x,y); else wCtx.lineTo(x,y);
+    x += slice;
+  }
+  wCtx.stroke();
+}
+function drawSpectrum(){
+  if(!analyser) return;
+  const len = analyser.frequencyBinCount;
+  const fd = new Uint8Array(len);
+  analyser.getByteFrequencyData(fd);
+  const w = specCanvas.width, h = specCanvas.height; sCtx.fillStyle='#08121a'; sCtx.fillRect(0,0,w,h);
+  const barW = Math.max(1, Math.floor(w/(len/2))); let x=0;
+  for(let i=0;i<len/2;i++){
+    const v = fd[i]/255; const bh = v*h;
+    sCtx.fillStyle = `rgba(0,209,255,${0.6 + 0.4*v})`;
+    sCtx.fillRect(x, h-bh, barW-1, bh);
+    x += barW;
+  }
+}
+/* RMS */
+function updateRMS(){
+  if(!analyser) return;
+  const bufLen = analyser.fftSize;
+  const td = new Uint8Array(bufLen);
+  analyser.getByteTimeDomainData(td);
+  let sum=0;
+  for(let i=0;i<bufLen;i++){ const v=(td[i]-128)/128; sum += v*v; }
+  const rms = Math.sqrt(sum/bufLen);
+  rmsFill.style.width = Math.min(100, rms*200) + '%';
+}
+
+/* main animation */
+function animate(){
+  animId = requestAnimationFrame(animate);
+  // auto rotate
+  if(autoChk.checked){
+    rotationAngle = (rotationAngle + Number(speedSlider.value)/60) % 360;
+    angleSlider.value = rotationAngle; angleNum.value = rotationAngle.toFixed(1);
+  } else {
+    rotationAngle = Number(angleSlider.value);
+  }
+  // apply polar*distance gain and proximity shelf
+  applyRealtimeParams();
+  // visual updates
+  drawFreqResponse();
+  drawPolar();
+  drawWaveform();
+  drawSpectrum();
+  updateRMS();
+}
+
+/* apply polar, distance and proximity to gain/filter */
+function applyRealtimeParams(){
+  if(!postGain || !proximityShelf) return;
+  const polarName = polarSel.value;
+  const ang = rotationAngle * Math.PI/180;
+  const polarFactor = polarBase(polarName, ang); // 0..1
+  const d = Number(distSlider.value);
+  const dg = distGain(d);
+  // overall linear gain
+  postGain.gain.setTargetAtTime(polarFactor * dg, audioCtx.currentTime, 0.05);
+  // proximity shelf
+  const prox = proximityDb(d);
+  proximityShelf.gain.setTargetAtTime(prox, audioCtx.currentTime, 0.05);
+}
+
+/* helper to clear canvases */
+function clearCanvases(){
+  [fCtx,pCtx,wCtx,sCtx].forEach(ctx=>{
+    const c = ctx.canvas;
+    ctx.fillStyle = '#08121a'; ctx.fillRect(0,0,c.width,c.height);
+  });
+  rmsFill.style.width='0%';
+}
+
+/* initial draw before mic */
+drawFreqResponse();
+drawPolar();
+clearCanvases();
+
+</script>
+</body>
+</html>
